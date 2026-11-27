@@ -1,0 +1,29 @@
+From: Droidloom development build
+Subject: [PATCH] health: declare the service interface so lazy start can find it
+
+The example health HAL's rc never names its interface. Upstream gets away
+with that because class_start hal starts the service early enough for
+BatteryService's wait to succeed. A Droidloom cell has no such guarantee:
+system_server's BatteryService.onStart blocks in
+HealthServiceWrapper.create on ServiceManager.waitForDeclaredService for
+android.hardware.health.IHealth/default, and when the service is not
+running the wait falls back to ctl.interface_start, which init rejects
+with PROP_ERROR_HANDLE_CONTROL_MESSAGE because no service is registered
+for the interface. system_server never leaves StartCoreServices and
+Android never finishes booting; observed on the Pixel 5a's barbet cell.
+
+Declaring the interface in the rc registers vendor.health-default with
+servicemanager as the handler for IHealth/default, so the framework's
+lazy start finds and starts the service. The loop's timer choice and the
+capability set of 0039 are unchanged.
+
+diff --git a/health/aidl/default/android.hardware.health-service.example.rc b/health/aidl/default/android.hardware.health-service.example.rc
+--- a/health/aidl/default/android.hardware.health-service.example.rc
++++ b/health/aidl/default/android.hardware.health-service.example.rc
+@@ -1,5 +1,6 @@
+ service vendor.health-default /vendor/bin/hw/android.hardware.health-service.example
++    interface aidl android.hardware.health.IHealth/default
+     class hal
+     user system
+     group system
+     capabilities BLOCK_SUSPEND
