@@ -479,7 +479,8 @@ devices are attached. If Droidloom is your only device, plain `adb shell` works.
 
 The connection is authenticated with your host's normal `~/.android/adbkey`.
 Only its public key is projected into Android. The endpoint uses Android's
-private network; Droidloom adds no LAN listener or inbound port forwarding.
+private network; Droidloom adds no LAN listener for it, and `lan_ports` (see
+[LAN apps](#lan-apps)) refuses any range that includes 5555.
 It reconnects automatically after an ADB server restart and disconnects when
 Droidloom stops, leaving your ADB server and other devices running.
 
@@ -492,6 +493,44 @@ and `journalctl -b -u droidloomd.service` reports `automatic ADB unavailable`.
 Install `android-tools`, fix the owner's home permissions, then restart
 Droidloom to prepare the key and connection. Custom ADB server addresses and
 custom key directories are not selected by the system daemon.
+
+## LAN apps
+
+Android reaches the internet and LAN addresses through the host's NAT, but by
+default the LAN cannot reach Android, and Android cannot find LAN devices: apps
+such as KDE Connect, LocalSend, casting, printing and media players see no
+other devices. Two settings in `/etc/droidloom/cell.json` change that; updates
+and setup keep them. Restart Droidloom after changing them.
+
+`lan_discovery` copies service discovery between Android and the host's other
+interfaces: mDNS (224.0.0.251:5353) both ways, Android's SSDP searches
+(239.255.255.250:1900) out and their replies back, and SSDP announcements in.
+Android then finds printers, casting targets, media servers and other devices
+that announce themselves; it connects to them through the NAT as before.
+
+```json
+"lan_discovery": true
+```
+
+`lan_ports` forwards host ports to Android, so LAN devices can connect to an
+app listening there, or reach it with a discovery broadcast. TCP addressed to
+the host, and UDP addressed to the host or sent as broadcast or multicast, are
+redirected to Android. A forwarded port is no longer available to host
+programs on other interfaces: forward KDE Connect's ports only if the host does
+not run KDE Connect or Valent itself. For KDE Connect, and LocalSend:
+
+```json
+"lan_ports": [
+  { "protocol": "tcp", "first": 1714, "last": 1764 },
+  { "protocol": "udp", "first": 1714, "last": 1764 },
+  { "protocol": "tcp", "first": 53317 },
+  { "protocol": "udp", "first": 53317 }
+]
+```
+
+Services Android announces itself reach the LAN with Android's private
+address, which LAN devices cannot reach; apps that need LAN devices to connect
+to them need their ports in `lan_ports`.
 
 ## Stop, restart, upgrade and remove
 

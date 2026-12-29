@@ -8,6 +8,7 @@
 //! private namespace. Each side is one `ip -batch` and the rules are one `nft`
 //! transaction, so a cell start spawns three helpers.
 
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
 use std::net::Ipv4Addr;
@@ -17,6 +18,7 @@ use std::process::Stdio;
 use crate::development::DevelopmentError;
 use crate::{CellSpec, LanPorts, LanProtocol};
 use crate::dhcp_responder::{DhcpResponder, Lease};
+use crate::discovery_relay::{self, DiscoveryRelay};
 
 const HOST_IPV4_CIDR: &str = "10.177.0.1/30";
 const CELL_IPV4_CIDR: &str = "10.177.0.2/32";
@@ -60,9 +62,11 @@ pub(crate) struct DevelopmentNetwork {
     names: NetworkNames,
     runtime_dir: PathBuf,
     lan_ports: Vec<LanPorts>,
+    lan_discovery: bool,
     resources: Vec<NetworkResource>,
     previous_ipv4_forward: Option<String>,
     dhcp: Option<DhcpResponder>,
+    discovery: Option<DiscoveryRelay>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -82,9 +86,11 @@ impl DevelopmentNetwork {
             names: NetworkNames::for_spec(spec),
             runtime_dir: spec.runtime_dir.clone(),
             lan_ports: spec.lan_ports.clone(),
+            lan_discovery: spec.lan_discovery,
             resources: Vec::new(),
             previous_ipv4_forward: None,
             dhcp: None,
+            discovery: None,
         };
 
         if let Err(error) = network.setup() {
@@ -110,7 +116,14 @@ impl DevelopmentNetwork {
         );
         self.enable_forwarding()?;
         self.setup_rules()?;
-        self.setup_ufw_forwarding()
+        self.setup_ufw_forwarding()?;
+        if self.lan_discovery {
+            self.discovery = Some(
+                DiscoveryRelay::start(&self.names.host_interface, LEASE.client)
+                    .map_err(|source| io_error("relay LAN discovery for the cell", source))?,
+            );
+        }
+        Ok(())
     }
 
     fn setup_ufw_forwarding(&mut self) -> Result<(), DevelopmentError> {
@@ -180,7 +193,11 @@ impl DevelopmentNetwork {
 
     /// Install both tables in one nftables transaction: all of it or nothing.
     fn setup_rules(&mut self) -> Result<(), DevelopmentError> {
-        run_script("nft", ["-f", "-"], &rules(&self.names, &self.lan_ports))?;
+        run_script(
+            "nft",
+            ["-f", "-"],
+            &rules(&self.names, &self.lan_ports, self.lan_discovery),
+        )?;
         self.resources.push(NetworkResource::FilterTable);
         self.resources.push(NetworkResource::NatTable);
         Ok(())
@@ -191,6 +208,7 @@ impl DevelopmentNetwork {
         let mut first_error = None;
         // Stop answering before the link goes away.
         self.dhcp = None;
+        self.discovery = None;
 
         while let Some(resource) = self.resources.pop() {
             let result = match resource {
@@ -300,9 +318,12 @@ impl DevelopmentNetwork {
 /// The cell's nftables tables. Android starts every connection itself unless
 /// `lan_ports` names host ports to forward to it: TCP addressed to the host,
 /// and UDP addressed to the host or broadcast or multicast, which LAN app
-/// discovery (KDE Connect, LocalSend) uses. The kernel forwards only packets
+/// discovery (KDE Connect, `LocalSend`) uses. The kernel forwards only packets
 /// addressed to this host, so those UDP datagrams are marked as such first.
-fn rules(names: &NetworkNames, lan_ports: &[LanPorts]) -> String {
+///
+/// With `lan_discovery`, Android's mDNS and SSDP multicast also reaches the
+/// host, for the discovery relay to copy to the LAN.
+fn rules(names: &NetworkNames, lan_ports: &[LanPorts], lan_discovery: bool) -> String {
     let NetworkNames {
         host_interface: host,
         filter_table,
@@ -310,6 +331,16 @@ fn rules(names: &NetworkNames, lan_ports: &[LanPorts]) -> String {
         ..
     } = names;
     let cell = LEASE.client;
+    let mut input_discovery = String::new();
+    if lan_discovery {
+        let groups: Vec<String> = discovery_relay::GROUPS.iter().map(|g| g.ip().to_string()).collect();
+        let ports: Vec<String> = discovery_relay::GROUPS.iter().map(|g| g.port().to_string()).collect();
+        input_discovery = format!(
+            "\t\tiifname \"{host}\" ip saddr {CELL_IPV4_CIDR} ip daddr {{ {} }} udp dport {{ {} }} accept\n",
+            groups.join(", "),
+            ports.join(", ")
+        );
+    }
     let mut forward_lan = String::new();
     let mut prerouting = String::new();
     if !lan_ports.is_empty() {
@@ -332,11 +363,12 @@ fn rules(names: &NetworkNames, lan_ports: &[LanPorts]) -> String {
                 LanProtocol::Tcp => ("local", ""),
                 LanProtocol::Udp => ("{ local, broadcast, multicast }", " meta pkttype set host"),
             };
-            forward.push_str(&format!(
-                "\t\tiifname != {{ \"{host}\", \"lo\" }} fib daddr type {types} {name} dport {{ {list} }}{mark} dnat to {cell}\n",
+            let _ = writeln!(
+                forward,
+                "\t\tiifname != {{ \"{host}\", \"lo\" }} fib daddr type {types} {name} dport {{ {list} }}{mark} dnat to {cell}",
                 name = protocol.name(),
                 list = ports.join(", "),
-            ));
+            );
         }
         prerouting = format!(
             "\tchain prerouting {{\n\t\ttype nat hook prerouting priority dstnat; policy accept;\n{forward}\t}}\n"
@@ -347,7 +379,7 @@ fn rules(names: &NetworkNames, lan_ports: &[LanPorts]) -> String {
 	chain input {{
 		type filter hook input priority filter; policy accept;
 		iifname "{host}" ip saddr {CELL_IPV4_CIDR} tcp sport 5555 ct state established accept
-		iifname "{host}" drop
+{input_discovery}		iifname "{host}" drop
 	}}
 	chain forward {{
 		type filter hook forward priority filter; policy accept;
@@ -553,6 +585,7 @@ mod tests {
             graphics_backend: crate::GraphicsBackend::default(),
             denial_socket: PathBuf::from("/run/user/1001/denial.sock"),
             lan_ports: Vec::new(),
+            lan_discovery: false,
         }
     }
 
@@ -566,7 +599,7 @@ mod tests {
 
     #[test]
     fn without_lan_ports_nothing_reaches_android_unasked() {
-        let rules = rules(&NetworkNames::for_spec(&spec(1000)), &[]);
+        let rules = rules(&NetworkNames::for_spec(&spec(1000)), &[], false);
         assert!(!rules.contains("dnat"));
         assert!(!rules.contains("prerouting"));
         assert!(rules.contains("oifname \"dlh1000\" drop"));
@@ -591,7 +624,7 @@ mod tests {
                 last: None,
             },
         ];
-        let rules = rules(&NetworkNames::for_spec(&spec(1000)), &ports);
+        let rules = rules(&NetworkNames::for_spec(&spec(1000)), &ports, false);
         assert!(rules.contains(
             "iifname != { \"dlh1000\", \"lo\" } fib daddr type local tcp dport { 1714-1764 } dnat to 10.177.0.2\n"
         ));
@@ -603,6 +636,17 @@ mod tests {
             .find("oifname \"dlh1000\" ip daddr 10.177.0.2/32 ct status dnat accept")
             .unwrap();
         assert!(accept < rules.find("oifname \"dlh1000\" drop").unwrap());
+    }
+
+    #[test]
+    fn lan_discovery_lets_only_android_multicast_discovery_reach_the_host() {
+        let names = NetworkNames::for_spec(&spec(1000));
+        assert!(!rules(&names, &[], false).contains("5353"));
+        let rules = rules(&names, &[], true);
+        let accept = rules
+            .find("iifname \"dlh1000\" ip saddr 10.177.0.2/32 ip daddr { 224.0.0.251, 239.255.255.250 } udp dport { 5353, 1900 } accept")
+            .unwrap();
+        assert!(accept < rules.find("iifname \"dlh1000\" drop").unwrap());
     }
 
     #[test]

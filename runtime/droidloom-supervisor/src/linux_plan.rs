@@ -925,6 +925,7 @@ mod tests {
             graphics_backend: crate::GraphicsBackend::default(),
             denial_socket: "/run/user/1000/denial/native-bridge.sock".into(),
             lan_ports: Vec::new(),
+            lan_discovery: false,
         }
     }
 

@@ -16,6 +16,7 @@ mod cpu_placement;
 pub mod development;
 mod development_network;
 mod dhcp_responder;
+mod discovery_relay;
 mod filesystem_guard;
 pub mod gapps;
 pub mod host_gpu;
@@ -298,6 +299,11 @@ pub struct CellSpec {
     /// Omission keeps Android unreachable from the LAN, as before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lan_ports: Vec<LanPorts>,
+    /// Copy LAN service discovery (mDNS and SSDP multicast) between Android
+    /// and the host's other interfaces, so Android finds casting targets,
+    /// printers and media servers on the LAN.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lan_discovery: bool,
 }
 
 impl CellSpec {
@@ -869,6 +875,7 @@ mod tests {
             graphics_backend: GraphicsBackend::default(),
             denial_socket: "/run/user/1000/denial/native-bridge.sock".into(),
             lan_ports: Vec::new(),
+            lan_discovery: false,
         }
     }
 

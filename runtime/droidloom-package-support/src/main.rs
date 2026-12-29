@@ -258,6 +258,7 @@ fn configuration(
             "shared_storage_directories",
             "share_user_folders",
             "lan_ports",
+            "lan_discovery",
             "subordinate_uids",
             "subordinate_gids",
         ] {

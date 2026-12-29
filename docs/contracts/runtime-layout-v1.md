@@ -478,6 +478,21 @@ TCP replies from that endpoint before dropping other cell-originated host
 traffic; inbound forwarding to the cell remains blocked. No host LAN listener
 or forwarding exception is created for ADB.
 
+Two optional cell specification fields open the cell to the LAN; updates and
+setup preserve both. `lan_ports` lists TCP and UDP port ranges forwarded from
+every host interface other than the cell link and loopback: TCP addressed to
+the host, and UDP addressed to the host or broadcast or multicast, are
+destination-translated to the cell. The kernel forwards only packets addressed
+to the host, so those UDP datagrams are marked as such first. The forward
+chain accepts exactly the translated connections, and UFW hosts get the
+matching transient rule. A range that includes 5555 is refused. With
+`lan_discovery`, the supervisor relays mDNS (224.0.0.251:5353) both ways,
+Android's SSDP searches (239.255.255.250:1900) out with their unicast replies
+returned to the searching port, and SSDP announcements in, between the cell
+link and the host's other multicast interfaces, never between two host
+interfaces, at most 200 datagrams per direction per second. The input chain
+then also accepts the cell's datagrams to those two groups and ports.
+
 The lifecycle owner runs `/usr/bin/adb` with the configured host user's UID,
 primary GID, that user's supplementary groups and passwd home directory. It
 never retains inherited daemon/root groups or starts a root ADB server. It starts
