@@ -21,6 +21,10 @@ const ALIASES: &[(&str, &str)] = &[
         "/usr/bin/droidloom-applications",
         "usr/bin/droidloom-applications",
     ),
+    (
+        "/usr/bin/droidloom-contacts",
+        "usr/bin/droidloom-contacts",
+    ),
     ("/usr/bin/droidloom-update", "usr/bin/droidloom-update"),
     ("/usr/bin/droidloom-doctor", "usr/bin/droidloom-doctor"),
     ("/usr/lib/droidloom/current", "usr/lib/droidloom/runtime"),
@@ -44,6 +48,10 @@ const ALIASES: &[(&str, &str)] = &[
     (
         "/usr/lib/systemd/user/droidloom-applications.service",
         "usr/lib/systemd/user/droidloom-applications.service",
+    ),
+    (
+        "/usr/lib/systemd/user/droidloom-contacts.service",
+        "usr/lib/systemd/user/droidloom-contacts.service",
     ),
     (
         "/usr/lib/systemd/user/droidloom-recovery.service",

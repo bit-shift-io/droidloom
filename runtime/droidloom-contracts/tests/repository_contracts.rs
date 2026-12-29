@@ -237,6 +237,15 @@ fn host_presentation_is_ordinary_wayland_without_plugin_artifacts() {
             .expect("read application catalog service");
     assert!(catalog_service.contains("ExecStart=/usr/bin/droidloom-applications"));
 
+    // The contacts sync writes to the user's Google account: never started
+    // without the user enabling it.
+    let contacts_service =
+        fs::read_to_string(root.join("packaging/systemd/user/droidloom-contacts.service"))
+            .expect("read contacts service");
+    assert!(contacts_service.contains("ExecStart=/usr/bin/droidloom-contacts"));
+    assert!(contacts_service.contains("WantedBy=droidloom.service"));
+    assert!(!service.contains("droidloom-contacts.service"));
+
     let catalog = fs::read_to_string(root.join("runtime/droidloom-applications/src/lib.rs"))
         .expect("read XDG application catalog");
     assert!(catalog.contains("/usr/bin/droidloomctl launch"));

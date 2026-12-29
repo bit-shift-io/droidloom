@@ -37,6 +37,7 @@ systemctl --user restart droidloom.service
 | `droidloom-wayland` | `droidloom-wayland` |
 | `droidloom-supervisor` | `droidloomd`, `droidloomctl`, `droidloom-supervisor`: install all three |
 | `droidloom-applications` | `droidloom-applications` |
+| `droidloom-contacts` | `droidloom-contacts` |
 | `droidloom-audio` | `droidloom-audio` |
 | `droidloom-gpu-server` | `droidloom-gpu-server` |
 | `droidloom-devices` | `droidloom-devices` |
@@ -718,7 +719,8 @@ cargo run --locked -j 1 -p droidloom-package -- build --component droidloom-supe
 This compiles the selected Cargo package and its Rust dependencies. Selecting
 `droidloom-supervisor` updates `droidloomctl`, `droidloomd` and the supervisor
 together. Other supported components are `droidloom-wayland`,
-`droidloom-applications`, `droidloom-doctor`, and `droidloom-package-support`.
+`droidloom-applications`, `droidloom-contacts`, `droidloom-doctor`, and
+`droidloom-package-support`.
 Repeat `--component` to select more than one. Without it, the command builds
 the complete runtime and Android components as before.
 

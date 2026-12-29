@@ -1,0 +1,17 @@
+[Unit]
+Description=Droidloom contacts sync with the host's vCard folder
+Documentation=https://github.com/denialwm/droidloom/blob/main/runtime/droidloom-contacts/README.md
+PartOf=droidloom.service
+After=droidloom.service
+ConditionPathExists=/etc/droidloom/cell.json
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/droidloom-contacts
+Restart=on-failure
+RestartSec=10
+
+[Install]
+# Off until the user enables it: it writes to the contacts of the Google
+# account signed in to Android.
+WantedBy=droidloom.service

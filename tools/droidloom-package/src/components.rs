@@ -18,6 +18,8 @@ pub enum Component {
     Wayland,
     #[value(name = "droidloom-applications", alias = "applications")]
     Applications,
+    #[value(name = "droidloom-contacts", alias = "contacts")]
+    Contacts,
     #[value(name = "droidloom-audio", alias = "audio")]
     Audio,
     #[value(name = "droidloom-gpu-server", alias = "gpu")]
@@ -36,6 +38,7 @@ impl Component {
             Self::Supervisor => "droidloom-supervisor",
             Self::Wayland => "droidloom-wayland",
             Self::Applications => "droidloom-applications",
+            Self::Contacts => "droidloom-contacts",
             Self::Audio => "droidloom-audio",
             Self::Gpu => "droidloom-gpu-server",
             Self::Devices => "droidloom-devices",
@@ -53,6 +56,7 @@ impl Component {
             ],
             Self::Wayland => &[("droidloom-wayland", "usr/bin/droidloom-wayland")],
             Self::Applications => &[("droidloom-applications", "usr/bin/droidloom-applications")],
+            Self::Contacts => &[("droidloom-contacts", "usr/bin/droidloom-contacts")],
             Self::Audio => &[("droidloom-audio", "usr/bin/droidloom-audio")],
             Self::Gpu => &[("droidloom-gpu-server", "usr/bin/droidloom-gpu-server")],
             Self::Devices => &[("droidloom-devices", "usr/bin/droidloom-devices")],
