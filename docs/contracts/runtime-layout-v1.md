@@ -485,7 +485,10 @@ the host, and UDP addressed to the host or broadcast or multicast, are
 destination-translated to the cell. The kernel forwards only packets addressed
 to the host, so those UDP datagrams are marked as such first. The forward
 chain accepts exactly the translated connections, and UFW hosts get the
-matching transient rule. A range that includes 5555 is refused. With
+matching transient rule. A range that includes 5555 is refused. `"*"` instead
+of a list forwards every TCP and UDP port the same way, except 5555 and any
+port a host socket matches (nftables `socket` lookup, per new connection or
+datagram), so host services keep their ports as they start and stop. With
 `lan_discovery`, the supervisor relays mDNS (224.0.0.251:5353) both ways,
 Android's SSDP searches (239.255.255.250:1900) out with their unicast replies
 returned to the searching port, and SSDP announcements in, between the cell

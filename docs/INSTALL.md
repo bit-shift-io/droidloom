@@ -528,6 +528,12 @@ not run KDE Connect or Valent itself. For KDE Connect, and LocalSend:
 ]
 ```
 
+`"lan_ports": "*"` forwards every port instead, except those a host program
+has a socket on when the connection or datagram arrives, and 5555. The host
+keeps SSH, its mDNS and DHCP clients and any service it starts later; Android
+gets everything else, so any Android app that listens is reachable from the
+LAN. Choose it only on networks you trust.
+
 Services Android announces itself reach the LAN with Android's private
 address, which LAN devices cannot reach; apps that need LAN devices to connect
 to them need their ports in `lan_ports`.

@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use crate::development::DevelopmentError;
-use crate::{CellSpec, LanPorts, LanProtocol};
+use crate::{CellSpec, LanPortSet, LanProtocol};
 use crate::dhcp_responder::{DhcpResponder, Lease};
 use crate::discovery_relay::{self, DiscoveryRelay};
 
@@ -32,6 +32,8 @@ const LEASE: Lease = Lease {
     client: Ipv4Addr::new(10, 177, 0, 2),
     prefix_len: 30,
 };
+/// Android's private ADB port, never forwarded from the LAN.
+const ADB_PORT: u16 = 5555;
 const IPV4_FORWARD_PATH: &str = "/proc/sys/net/ipv4/ip_forward";
 const IPV4_FORWARD_STATE_FILE: &str = "host-ipv4-forward.before";
 const NETNS_DIR: &str = "/run/netns";
@@ -61,7 +63,7 @@ impl NetworkNames {
 pub(crate) struct DevelopmentNetwork {
     names: NetworkNames,
     runtime_dir: PathBuf,
-    lan_ports: Vec<LanPorts>,
+    lan_ports: LanPortSet,
     lan_discovery: bool,
     resources: Vec<NetworkResource>,
     previous_ipv4_forward: Option<String>,
@@ -323,7 +325,7 @@ impl DevelopmentNetwork {
 ///
 /// With `lan_discovery`, Android's mDNS and SSDP multicast also reaches the
 /// host, for the discovery relay to copy to the LAN.
-fn rules(names: &NetworkNames, lan_ports: &[LanPorts], lan_discovery: bool) -> String {
+fn rules(names: &NetworkNames, lan_ports: &LanPortSet, lan_discovery: bool) -> String {
     let NetworkNames {
         host_interface: host,
         filter_table,
@@ -347,28 +349,45 @@ fn rules(names: &NetworkNames, lan_ports: &[LanPorts], lan_discovery: bool) -> S
         forward_lan =
             format!("\t\toifname \"{host}\" ip daddr {CELL_IPV4_CIDR} ct status dnat accept\n");
         let mut forward = String::new();
-        for protocol in [LanProtocol::Tcp, LanProtocol::Udp] {
-            let ports: Vec<String> = lan_ports
-                .iter()
-                .filter(|range| range.protocol == protocol)
-                .map(|range| match range.last {
-                    Some(last) if last != range.first => format!("{}-{last}", range.first),
-                    _ => range.first.to_string(),
-                })
-                .collect();
-            if ports.is_empty() {
-                continue;
+        match lan_ports {
+            // Each new connection or datagram goes to Android unless a host
+            // program has a socket for it then, so the host keeps its own
+            // services (SSH, mDNS, DHCP) as they come and go.
+            LanPortSet::Every(_) => {
+                let _ = write!(
+                    forward,
+                    "\t\tiifname {{ \"{host}\", \"lo\" }} return\n\
+                     \t\tmeta l4proto {{ tcp, udp }} th dport {ADB_PORT} return\n\
+                     \t\tsocket transparent 0 return\n\
+                     \t\tfib daddr type local meta l4proto tcp dnat to {cell}\n\
+                     \t\tfib daddr type {{ local, broadcast, multicast }} meta l4proto udp meta pkttype set host dnat to {cell}\n"
+                );
             }
-            let (types, mark) = match protocol {
-                LanProtocol::Tcp => ("local", ""),
-                LanProtocol::Udp => ("{ local, broadcast, multicast }", " meta pkttype set host"),
-            };
-            let _ = writeln!(
-                forward,
-                "\t\tiifname != {{ \"{host}\", \"lo\" }} fib daddr type {types} {name} dport {{ {list} }}{mark} dnat to {cell}",
-                name = protocol.name(),
-                list = ports.join(", "),
-            );
+            LanPortSet::Listed(lan_ports) => {
+                for protocol in [LanProtocol::Tcp, LanProtocol::Udp] {
+                    let ports: Vec<String> = lan_ports
+                        .iter()
+                        .filter(|range| range.protocol == protocol)
+                        .map(|range| match range.last {
+                            Some(last) if last != range.first => format!("{}-{last}", range.first),
+                            _ => range.first.to_string(),
+                        })
+                        .collect();
+                    if ports.is_empty() {
+                        continue;
+                    }
+                    let (types, mark) = match protocol {
+                        LanProtocol::Tcp => ("local", ""),
+                        LanProtocol::Udp => ("{ local, broadcast, multicast }", " meta pkttype set host"),
+                    };
+                    let _ = writeln!(
+                        forward,
+                        "\t\tiifname != {{ \"{host}\", \"lo\" }} fib daddr type {types} {name} dport {{ {list} }}{mark} dnat to {cell}",
+                        name = protocol.name(),
+                        list = ports.join(", "),
+                    );
+                }
+            }
         }
         prerouting = format!(
             "\tchain prerouting {{\n\t\ttype nat hook prerouting priority dstnat; policy accept;\n{forward}\t}}\n"
@@ -556,7 +575,7 @@ fn io_error(context: &str, source: std::io::Error) -> DevelopmentError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::IdRange;
+    use crate::{IdRange, LanPorts};
     use std::path::PathBuf;
 
     fn spec(host_uid: u32) -> CellSpec {
@@ -584,7 +603,7 @@ mod tests {
             render_node: PathBuf::from("/dev/dri/renderD128"),
             graphics_backend: crate::GraphicsBackend::default(),
             denial_socket: PathBuf::from("/run/user/1001/denial.sock"),
-            lan_ports: Vec::new(),
+            lan_ports: crate::LanPortSet::default(),
             lan_discovery: false,
         }
     }
@@ -599,7 +618,7 @@ mod tests {
 
     #[test]
     fn without_lan_ports_nothing_reaches_android_unasked() {
-        let rules = rules(&NetworkNames::for_spec(&spec(1000)), &[], false);
+        let rules = rules(&NetworkNames::for_spec(&spec(1000)), &LanPortSet::default(), false);
         assert!(!rules.contains("dnat"));
         assert!(!rules.contains("prerouting"));
         assert!(rules.contains("oifname \"dlh1000\" drop"));
@@ -624,7 +643,7 @@ mod tests {
                 last: None,
             },
         ];
-        let rules = rules(&NetworkNames::for_spec(&spec(1000)), &ports, false);
+        let rules = rules(&NetworkNames::for_spec(&spec(1000)), &LanPortSet::Listed(ports.to_vec()), false);
         assert!(rules.contains(
             "iifname != { \"dlh1000\", \"lo\" } fib daddr type local tcp dport { 1714-1764 } dnat to 10.177.0.2\n"
         ));
@@ -639,10 +658,27 @@ mod tests {
     }
 
     #[test]
+    fn every_port_goes_to_android_unless_the_host_has_a_socket_for_it() {
+        let rules = rules(
+            &NetworkNames::for_spec(&spec(1000)),
+            &LanPortSet::Every("*".into()),
+            false,
+        );
+        let at = |text: &str| rules.find(text).unwrap_or_else(|| panic!("{text}"));
+        let dnat = at("fib daddr type local meta l4proto tcp dnat to 10.177.0.2");
+        // The cell link, ADB and every port a host program uses stay out.
+        assert!(at("iifname { \"dlh1000\", \"lo\" } return") < dnat);
+        assert!(at("meta l4proto { tcp, udp } th dport 5555 return") < dnat);
+        assert!(at("socket transparent 0 return") < dnat);
+        assert!(rules.contains("meta l4proto udp meta pkttype set host dnat to 10.177.0.2"));
+        assert!(rules.contains("ct status dnat accept"));
+    }
+
+    #[test]
     fn lan_discovery_lets_only_android_multicast_discovery_reach_the_host() {
         let names = NetworkNames::for_spec(&spec(1000));
-        assert!(!rules(&names, &[], false).contains("5353"));
-        let rules = rules(&names, &[], true);
+        assert!(!rules(&names, &LanPortSet::default(), false).contains("5353"));
+        let rules = rules(&names, &LanPortSet::default(), true);
         let accept = rules
             .find("iifname \"dlh1000\" ip saddr 10.177.0.2/32 ip daddr { 224.0.0.251, 239.255.255.250 } udp dport { 5353, 1900 } accept")
             .unwrap();

@@ -135,6 +135,31 @@ impl LanPorts {
     }
 }
 
+/// The host ports forwarded to Android: listed ranges, or `"*"` for every
+/// port no host program has a socket on.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum LanPortSet {
+    /// `"*"`: every TCP and UDP port except those a host program has a
+    /// socket on when a connection or datagram arrives, and 5555.
+    Every(String),
+    /// The listed ranges only.
+    Listed(Vec<LanPorts>),
+}
+
+impl Default for LanPortSet {
+    fn default() -> Self {
+        Self::Listed(Vec::new())
+    }
+}
+
+impl LanPortSet {
+    /// Whether nothing is forwarded.
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Listed(ranges) if ranges.is_empty())
+    }
+}
+
 /// Android's private ADB port, never forwarded from the LAN.
 const ADB_PORT: u16 = 5555;
 
@@ -295,10 +320,11 @@ pub struct CellSpec {
     pub graphics_backend: GraphicsBackend,
     /// Authenticated Denial endpoint exposed at the fixed Android path.
     pub denial_socket: PathBuf,
-    /// Host ports forwarded to Android from every other host interface.
+    /// Host ports forwarded to Android from every other host interface: a
+    /// list of ranges, or `"*"` for all the host does not use itself.
     /// Omission keeps Android unreachable from the LAN, as before.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub lan_ports: Vec<LanPorts>,
+    #[serde(default, skip_serializing_if = "LanPortSet::is_empty")]
+    pub lan_ports: LanPortSet,
     /// Copy LAN service discovery (mDNS and SSDP multicast) between Android
     /// and the host's other interfaces, so Android finds casting targets,
     /// printers and media servers on the LAN.
@@ -477,7 +503,15 @@ fn is_android_shared_storage_name(name: &str) -> bool {
     matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
 }
 
-fn validate_lan_ports(ports: &[LanPorts], problems: &mut Vec<String>) {
+fn validate_lan_ports(ports: &LanPortSet, problems: &mut Vec<String>) {
+    let ports = match ports {
+        LanPortSet::Every(all) if all == "*" => return,
+        LanPortSet::Every(_) => {
+            problems.push("lan_ports must be a list of ranges or \"*\"".into());
+            return;
+        }
+        LanPortSet::Listed(ranges) => ranges,
+    };
     for (index, range) in ports.iter().enumerate() {
         if range.first == 0 || range.end() < range.first {
             problems.push(format!(
@@ -830,11 +864,11 @@ mod tests {
             (5000, Some(6000), false),
             (5555, None, false),
         ] {
-            spec.lan_ports = vec![LanPorts {
+            spec.lan_ports = LanPortSet::Listed(vec![LanPorts {
                 protocol: LanProtocol::Tcp,
                 first,
                 last,
-            }];
+            }]);
             assert_eq!(spec.validate().is_ok(), valid, "{first}-{last:?}");
         }
         let parsed: LanPorts =
@@ -847,6 +881,11 @@ mod tests {
                 last: Some(1764)
             }
         );
+        spec.lan_ports = serde_json::from_str(r#""*""#).unwrap();
+        assert_eq!(spec.lan_ports, LanPortSet::Every("*".into()));
+        assert!(spec.validate().is_ok());
+        spec.lan_ports = serde_json::from_str(r#""all""#).unwrap();
+        assert!(spec.validate().is_err());
     }
 
     fn spec() -> CellSpec {
@@ -874,7 +913,7 @@ mod tests {
             render_node: "/dev/dri/renderD128".into(),
             graphics_backend: GraphicsBackend::default(),
             denial_socket: "/run/user/1000/denial/native-bridge.sock".into(),
-            lan_ports: Vec::new(),
+            lan_ports: crate::LanPortSet::default(),
             lan_discovery: false,
         }
     }
