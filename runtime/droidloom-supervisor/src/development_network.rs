@@ -14,8 +14,8 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use crate::CellSpec;
 use crate::development::DevelopmentError;
+use crate::{CellSpec, LanPorts, LanProtocol};
 use crate::dhcp_responder::{DhcpResponder, Lease};
 
 const HOST_IPV4_CIDR: &str = "10.177.0.1/30";
@@ -59,6 +59,7 @@ impl NetworkNames {
 pub(crate) struct DevelopmentNetwork {
     names: NetworkNames,
     runtime_dir: PathBuf,
+    lan_ports: Vec<LanPorts>,
     resources: Vec<NetworkResource>,
     previous_ipv4_forward: Option<String>,
     dhcp: Option<DhcpResponder>,
@@ -71,6 +72,7 @@ enum NetworkResource {
     FilterTable,
     NatTable,
     UfwForwardRule,
+    UfwLanRule,
 }
 
 impl DevelopmentNetwork {
@@ -79,6 +81,7 @@ impl DevelopmentNetwork {
         let mut network = Self {
             names: NetworkNames::for_spec(spec),
             runtime_dir: spec.runtime_dir.clone(),
+            lan_ports: spec.lan_ports.clone(),
             resources: Vec::new(),
             previous_ipv4_forward: None,
             dhcp: None,
@@ -117,6 +120,10 @@ impl DevelopmentNetwork {
         if ufw_chain_exists()? {
             run("iptables", ufw_rule_arguments("-I", &self.names))?;
             self.resources.push(NetworkResource::UfwForwardRule);
+            if !self.lan_ports.is_empty() {
+                run("iptables", ufw_lan_rule_arguments("-I", &self.names))?;
+                self.resources.push(NetworkResource::UfwLanRule);
+            }
         }
         Ok(())
     }
@@ -173,39 +180,7 @@ impl DevelopmentNetwork {
 
     /// Install both tables in one nftables transaction: all of it or nothing.
     fn setup_rules(&mut self) -> Result<(), DevelopmentError> {
-        let NetworkNames {
-            host_interface: host,
-            filter_table,
-            nat_table,
-            ..
-        } = &self.names;
-        run_script(
-            "nft",
-            ["-f", "-"],
-            &format!(
-                r#"table inet {filter_table} {{
-	chain input {{
-		type filter hook input priority filter; policy accept;
-		iifname "{host}" ip saddr {CELL_IPV4_CIDR} tcp sport 5555 ct state established accept
-		iifname "{host}" drop
-	}}
-	chain forward {{
-		type filter hook forward priority filter; policy accept;
-		iifname "{host}" ip saddr != {CELL_IPV4_CIDR} drop
-		iifname "{host}" ip saddr {CELL_IPV4_CIDR} accept
-		oifname "{host}" ip daddr {CELL_IPV4_CIDR} ct state established,related accept
-		oifname "{host}" drop
-	}}
-}}
-table ip {nat_table} {{
-	chain postrouting {{
-		type nat hook postrouting priority srcnat; policy accept;
-		ip saddr {CELL_IPV4_CIDR} masquerade
-	}}
-}}
-"#
-            ),
-        )?;
+        run_script("nft", ["-f", "-"], &rules(&self.names, &self.lan_ports))?;
         self.resources.push(NetworkResource::FilterTable);
         self.resources.push(NetworkResource::NatTable);
         Ok(())
@@ -220,6 +195,7 @@ table ip {nat_table} {{
         while let Some(resource) = self.resources.pop() {
             let result = match resource {
                 NetworkResource::UfwForwardRule => remove_ufw_rule(&self.names),
+                NetworkResource::UfwLanRule => remove_ufw_lan_rule(&self.names),
                 NetworkResource::Namespace => run("ip", ["netns", "delete", &self.names.namespace]),
                 NetworkResource::HostInterface => {
                     run("ip", ["link", "delete", &self.names.host_interface])
@@ -260,6 +236,7 @@ table ip {nat_table} {{
         let mut first_error = None;
 
         record_error(&mut first_error, remove_ufw_rule(&names));
+        record_error(&mut first_error, remove_ufw_lan_rule(&names));
         record_error(
             &mut first_error,
             run_script(
@@ -320,6 +297,100 @@ table ip {nat_table} {{
     }
 }
 
+/// The cell's nftables tables. Android starts every connection itself unless
+/// `lan_ports` names host ports to forward to it: TCP addressed to the host,
+/// and UDP addressed to the host or broadcast or multicast, which LAN app
+/// discovery (KDE Connect, LocalSend) uses. The kernel forwards only packets
+/// addressed to this host, so those UDP datagrams are marked as such first.
+fn rules(names: &NetworkNames, lan_ports: &[LanPorts]) -> String {
+    let NetworkNames {
+        host_interface: host,
+        filter_table,
+        nat_table,
+        ..
+    } = names;
+    let cell = LEASE.client;
+    let mut forward_lan = String::new();
+    let mut prerouting = String::new();
+    if !lan_ports.is_empty() {
+        forward_lan =
+            format!("\t\toifname \"{host}\" ip daddr {CELL_IPV4_CIDR} ct status dnat accept\n");
+        let mut forward = String::new();
+        for protocol in [LanProtocol::Tcp, LanProtocol::Udp] {
+            let ports: Vec<String> = lan_ports
+                .iter()
+                .filter(|range| range.protocol == protocol)
+                .map(|range| match range.last {
+                    Some(last) if last != range.first => format!("{}-{last}", range.first),
+                    _ => range.first.to_string(),
+                })
+                .collect();
+            if ports.is_empty() {
+                continue;
+            }
+            let (types, mark) = match protocol {
+                LanProtocol::Tcp => ("local", ""),
+                LanProtocol::Udp => ("{ local, broadcast, multicast }", " meta pkttype set host"),
+            };
+            forward.push_str(&format!(
+                "\t\tiifname != {{ \"{host}\", \"lo\" }} fib daddr type {types} {name} dport {{ {list} }}{mark} dnat to {cell}\n",
+                name = protocol.name(),
+                list = ports.join(", "),
+            ));
+        }
+        prerouting = format!(
+            "\tchain prerouting {{\n\t\ttype nat hook prerouting priority dstnat; policy accept;\n{forward}\t}}\n"
+        );
+    }
+    format!(
+        r#"table inet {filter_table} {{
+	chain input {{
+		type filter hook input priority filter; policy accept;
+		iifname "{host}" ip saddr {CELL_IPV4_CIDR} tcp sport 5555 ct state established accept
+		iifname "{host}" drop
+	}}
+	chain forward {{
+		type filter hook forward priority filter; policy accept;
+		iifname "{host}" ip saddr != {CELL_IPV4_CIDR} drop
+		iifname "{host}" ip saddr {CELL_IPV4_CIDR} accept
+		oifname "{host}" ip daddr {CELL_IPV4_CIDR} ct state established,related accept
+{forward_lan}		oifname "{host}" drop
+	}}
+}}
+table ip {nat_table} {{
+{prerouting}	chain postrouting {{
+		type nat hook postrouting priority srcnat; policy accept;
+		ip saddr {CELL_IPV4_CIDR} masquerade
+	}}
+}}
+"#
+    )
+}
+
+/// UFW's forward policy drops what `lan_ports` forwards in; this accepts
+/// exactly that: connections to the cell that nftables redirected.
+fn ufw_lan_rule_arguments<'a>(operation: &'a str, names: &'a NetworkNames) -> [&'a str; 17] {
+    [
+        "-w",
+        operation,
+        "ufw-user-forward",
+        "-o",
+        &names.host_interface,
+        "-d",
+        CELL_IPV4_CIDR,
+        "-m",
+        "conntrack",
+        "--ctstate",
+        "DNAT",
+        "-m",
+        "comment",
+        "--comment",
+        &names.namespace,
+        "-j",
+        "ACCEPT",
+    ]
+}
+
 fn ufw_rule_arguments<'a>(operation: &'a str, names: &'a NetworkNames) -> [&'a str; 13] {
     [
         "-w",
@@ -349,6 +420,13 @@ fn ufw_chain_exists() -> Result<bool, DevelopmentError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(io_error("inspect UFW forwarding chain", error)),
     }
+}
+
+fn remove_ufw_lan_rule(names: &NetworkNames) -> Result<(), DevelopmentError> {
+    if ufw_chain_exists()? && command_succeeds("iptables", ufw_lan_rule_arguments("-C", names))? {
+        run("iptables", ufw_lan_rule_arguments("-D", names))?;
+    }
+    Ok(())
 }
 
 fn remove_ufw_rule(names: &NetworkNames) -> Result<(), DevelopmentError> {
@@ -474,6 +552,7 @@ mod tests {
             render_node: PathBuf::from("/dev/dri/renderD128"),
             graphics_backend: crate::GraphicsBackend::default(),
             denial_socket: PathBuf::from("/run/user/1001/denial.sock"),
+            lan_ports: Vec::new(),
         }
     }
 
@@ -483,6 +562,47 @@ mod tests {
         assert_eq!(names.namespace, "droidloom-u1001");
         assert_eq!(names.host_interface, "dlh1001");
         assert!(names.host_interface.len() < libc::IF_NAMESIZE);
+    }
+
+    #[test]
+    fn without_lan_ports_nothing_reaches_android_unasked() {
+        let rules = rules(&NetworkNames::for_spec(&spec(1000)), &[]);
+        assert!(!rules.contains("dnat"));
+        assert!(!rules.contains("prerouting"));
+        assert!(rules.contains("oifname \"dlh1000\" drop"));
+    }
+
+    #[test]
+    fn lan_ports_forward_to_android_and_mark_udp_discovery_for_this_host() {
+        let ports = [
+            LanPorts {
+                protocol: LanProtocol::Tcp,
+                first: 1714,
+                last: Some(1764),
+            },
+            LanPorts {
+                protocol: LanProtocol::Udp,
+                first: 1714,
+                last: Some(1764),
+            },
+            LanPorts {
+                protocol: LanProtocol::Udp,
+                first: 53317,
+                last: None,
+            },
+        ];
+        let rules = rules(&NetworkNames::for_spec(&spec(1000)), &ports);
+        assert!(rules.contains(
+            "iifname != { \"dlh1000\", \"lo\" } fib daddr type local tcp dport { 1714-1764 } dnat to 10.177.0.2\n"
+        ));
+        assert!(rules.contains(
+            "iifname != { \"dlh1000\", \"lo\" } fib daddr type { local, broadcast, multicast } udp dport { 1714-1764, 53317 } meta pkttype set host dnat to 10.177.0.2\n"
+        ));
+        // Only what was redirected passes, before the link's final drop.
+        let accept = rules
+            .find("oifname \"dlh1000\" ip daddr 10.177.0.2/32 ct status dnat accept")
+            .unwrap();
+        assert!(accept < rules.find("oifname \"dlh1000\" drop").unwrap());
     }
 
     #[test]

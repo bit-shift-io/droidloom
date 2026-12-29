@@ -257,6 +257,7 @@ fn configuration(
             "gapps_dir",
             "shared_storage_directories",
             "share_user_folders",
+            "lan_ports",
             "subordinate_uids",
             "subordinate_gids",
         ] {

@@ -786,6 +786,7 @@ fn preserve_settings(spec: &mut Value, existing: &Value, uid: u32) -> Result<()>
         "subordinate_gids",
         "shared_storage_directories",
         "share_user_folders",
+        "lan_ports",
     ] {
         if let Some(value) = existing.get(field) {
             spec[field] = value.clone();

@@ -92,6 +92,51 @@ pub struct AndroidRuntimeDirectory {
     pub target: PathBuf,
 }
 
+/// A transport protocol of [`LanPorts`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LanProtocol {
+    /// TCP: connections addressed to the host.
+    Tcp,
+    /// UDP: datagrams addressed to the host, and broadcast or multicast
+    /// ones, which app discovery uses.
+    Udp,
+}
+
+impl LanProtocol {
+    /// The protocol's nftables name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+        }
+    }
+}
+
+/// Host ports forwarded to Android, so LAN devices reach an Android app that
+/// listens on them, such as KDE Connect (TCP and UDP 1714-1764).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LanPorts {
+    /// TCP or UDP.
+    pub protocol: LanProtocol,
+    /// The first port of the range.
+    pub first: u16,
+    /// The last port of the range; omission forwards `first` alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<u16>,
+}
+
+impl LanPorts {
+    /// The last port of the range.
+    pub fn end(&self) -> u16 {
+        self.last.unwrap_or(self.first)
+    }
+}
+
+/// Android's private ADB port, never forwarded from the LAN.
+const ADB_PORT: u16 = 5555;
+
 /// One host-owned directory exposed as a top-level Android shared-storage
 /// collection through an idmapped bind mount.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -249,6 +294,10 @@ pub struct CellSpec {
     pub graphics_backend: GraphicsBackend,
     /// Authenticated Denial endpoint exposed at the fixed Android path.
     pub denial_socket: PathBuf,
+    /// Host ports forwarded to Android from every other host interface.
+    /// Omission keeps Android unreachable from the LAN, as before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lan_ports: Vec<LanPorts>,
 }
 
 impl CellSpec {
@@ -372,6 +421,7 @@ impl CellSpec {
         }
 
         validate_shared_storage_specs(&self.shared_storage_directories, &mut problems);
+        validate_lan_ports(&self.lan_ports, &mut problems);
 
         let render_name = self.render_node.file_name().and_then(|name| name.to_str());
         let render_number = render_name
@@ -419,6 +469,20 @@ fn is_android_shared_storage_name(name: &str) -> bool {
     }
     let mut components = Path::new(name).components();
     matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+}
+
+fn validate_lan_ports(ports: &[LanPorts], problems: &mut Vec<String>) {
+    for (index, range) in ports.iter().enumerate() {
+        if range.first == 0 || range.end() < range.first {
+            problems.push(format!(
+                "lan_ports[{index}] must name ports 1 to 65535, first no greater than last"
+            ));
+        } else if (range.first..=range.end()).contains(&ADB_PORT) {
+            problems.push(format!(
+                "lan_ports[{index}] must not include {ADB_PORT}, Android's private ADB port"
+            ));
+        }
+    }
 }
 
 fn validate_shared_storage_specs(
@@ -749,6 +813,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn lan_ports_must_be_real_ranges_without_adb() {
+        let mut spec = spec();
+        for (first, last, valid) in [
+            (1714, Some(1764), true),
+            (53317, None, true),
+            (0, None, false),
+            (1764, Some(1714), false),
+            (5000, Some(6000), false),
+            (5555, None, false),
+        ] {
+            spec.lan_ports = vec![LanPorts {
+                protocol: LanProtocol::Tcp,
+                first,
+                last,
+            }];
+            assert_eq!(spec.validate().is_ok(), valid, "{first}-{last:?}");
+        }
+        let parsed: LanPorts =
+            serde_json::from_str(r#"{"protocol":"udp","first":1714,"last":1764}"#).unwrap();
+        assert_eq!(
+            parsed,
+            LanPorts {
+                protocol: LanProtocol::Udp,
+                first: 1714,
+                last: Some(1764)
+            }
+        );
+    }
+
     fn spec() -> CellSpec {
         CellSpec {
             host_uid: 1000,
@@ -774,6 +868,7 @@ mod tests {
             render_node: "/dev/dri/renderD128".into(),
             graphics_backend: GraphicsBackend::default(),
             denial_socket: "/run/user/1000/denial/native-bridge.sock".into(),
+            lan_ports: Vec::new(),
         }
     }
 
